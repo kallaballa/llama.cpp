@@ -747,7 +747,29 @@ socket_ptr socket_t::create_server(const char * host, int port) {
     if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
         return nullptr;
     }
-    if (listen(sockfd, 1) < 0) {
+    // **A backlog of 1, and it is a real defect on this cluster.** `listen(fd, 1)`
+    // gives the kernel room for exactly one *unaccepted* connection. The RPC server
+    // accepts and then serves that client synchronously for the whole session
+    // (`ggml-rpc.cpp` `rpc_serve_client`), so while a peer is serving a loaded model
+    // the only queue slot is held by the live session and every *new* connect is
+    // dropped by the kernel -- not refused (no RST), just never acked, so the peer
+    // looks "down" to a probe while it is in fact busy.
+    //
+    // Measured on phone1 (`10.201.109.5:50111`) while a 70B load held the session:
+    //
+    //   BEFORE my connect : ListenOverflows=55  ListenDrops=106
+    //   AFTER  my connect : ListenOverflows=62  ListenDrops=113   (one 10 s attempt)
+    //
+    // `/proc/net/tcp` showed the listener LISTEN with a fill of 2 (backlog 1 + one
+    // in progress) and two `SYN_RECV` sockets queued behind it. So `v4d-cluster
+    // status --live` and `cluster.triage` reported live, serving peers as `unknown` /
+    // `no_peer` -- the false-blocker class `P0-6` set out to remove.
+    //
+    // SOMAXCONN lets the kernel *queue* a probe until the server reaches its next
+    // `accept()`, which is the difference between "busy" and "gone". The server is
+    // still one-client-at-a-time; this does not make it concurrent, it makes a second
+    // connection wait instead of vanish.
+    if (listen(sockfd, SOMAXCONN) < 0) {
         return nullptr;
     }
     LOG_DBG("[%s] listening on %s:%d\n", __func__, host, port);
